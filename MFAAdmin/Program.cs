@@ -1336,11 +1336,12 @@ namespace MFAAdmin
             var message = new MimeMessage();
             message.From.Add(fromMailbox);
             message.To.Add(toMailbox);
-            message.Subject = $"[AUDIT] {action} - {DateTime.Now:yyyy-MM-dd HH:mm}";
+            // The server is named in subject and body: one NotifyAddress often serves several servers.
+            message.Subject = $"[AUDIT] {action} on {Environment.MachineName} - {DateTime.Now:yyyy-MM-dd HH:mm}";
 
             message.Body = new TextPart("plain")
             {
-                Text = $"Action: {action}\nTimestamp: {DateTime.Now}\nDetails: {details}\n\nThis is an automated notification from the {SiteName} MFA Provisioning Tool."
+                Text = $"Action: {action}\nServer: {Environment.MachineName}\nTimestamp: {DateTime.Now}\nDetails: {details}\n\nThis is an automated notification from the {SiteName} MFA Provisioning Tool."
             };
 
             using var client = new MailKit.Net.Smtp.SmtpClient();

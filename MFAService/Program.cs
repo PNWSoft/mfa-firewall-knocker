@@ -1766,7 +1766,8 @@ internal static class ServiceMail
             ServiceLogger.Warn($"[{tag}] Smtp:NotifyAddress is not configured - cannot send alert.");
             return false;
         }
-        return Send(config, tag, notify, subject, body);
+        // Named in every admin message, since one NotifyAddress often serves several servers.
+        return Send(config, tag, notify, subject, body + $"\nServer: {Environment.MachineName}");
     }
 
     internal static bool Send(IConfiguration config, string tag, string to, string subject, string body)

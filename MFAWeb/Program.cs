@@ -2150,7 +2150,8 @@ public static class LoginFailureMonitor
                 Subject = $"[MFA] {failures} failed logins for {username}",
                 Body    = $"{failures} failed login attempts for '{username}' within {_window.TotalMinutes:0} minutes.\n" +
                           $"Most recent attempt from {clientIp}.\n\n" +
-                          "This is a detection alert only — the account is NOT locked.\n\n-- MFAWeb login monitor"
+                          "This is a detection alert only — the account is NOT locked.\n\n-- MFAWeb login monitor\n" +
+                          $"Server: {Environment.MachineName}"
             };
             using var client = new SmtpClient(host, port) { EnableSsl = useSsl };
             if (!string.IsNullOrWhiteSpace(user) && !string.IsNullOrWhiteSpace(pass))
