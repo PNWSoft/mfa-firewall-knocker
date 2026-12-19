@@ -1,0 +1,25 @@
+# Example CrowdSec parser for MFAWeb's [PROBE] lines. Not an official part of the project:
+# see ../../README.md.
+#
+# MFAWeb writes lines such as
+#   [2026-12-18 18:41:57 UTC] [WRN] [PROBE] Passkey sign-in attempted for 'a@example.com' (no such account) from 192.0.2.10
+# The address at the end is the TCP peer MFAWeb saw (it ignores X-Forwarded-For). The message
+# can carry request-derived text, so the pattern takes the address only from the end of the
+# line, which MFAWeb always writes last. The hourly "[PROBE] Summary ..." line has no trailing
+# address and is deliberately not matched.
+onsuccess: next_stage
+filter: "evt.Parsed.program == 'mfa-web'"
+name: mfa-firewall-knocker/probe-logs
+description: "Parse MFAWeb [PROBE] lines (pre-authentication failures)"
+grok:
+  pattern: '^\[%{YEAR:year}-%{MONTHNUM:month}-%{MONTHDAY:day} %{TIME:time} UTC\] \[WRN\] \[PROBE\] %{DATA:probe_message} from %{IP:source_ip}$'
+  apply_on: message
+statics:
+  - meta: service
+    value: mfa-firewall-knocker
+  - meta: log_type
+    value: mfa_probe
+  - meta: source_ip
+    expression: "evt.Parsed.source_ip"
+  - target: evt.StrTime
+    expression: "evt.Parsed.year + '-' + evt.Parsed.month + '-' + evt.Parsed.day + 'T' + evt.Parsed.time + 'Z'"

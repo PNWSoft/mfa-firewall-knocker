@@ -1,0 +1,9 @@
+# Example CrowdSec acquisition for MFAWeb's log (Linux default location).
+# On Windows, MFAWeb logs to C:\ProgramData\MFAAuth\Logs\ unless LogPath says otherwise:
+#   filenames:
+#     - C:\ProgramData\MFAAuth\Logs\mfaweb_*.log
+# The type label must stay "mfa-web": the parser matches on it.
+filenames:
+  - /var/log/mfa-auth/mfaweb_*.log
+labels:
+  type: mfa-web

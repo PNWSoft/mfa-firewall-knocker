@@ -961,7 +961,11 @@ app.MapPost("/setup-passkey", async (HttpContext context, IAntiforgery antiforge
     {
         // A live token resolved this account. Token/username guesses never reach here.
         LoginFailureMonitor.RecordFailure(provisionUsername!, context.Connection.RemoteIpAddress?.ToString() ?? "unknown");
-        AuditLogger.Warn($"Passkey provisioning - invalid password for '{username}'");
+        // A [PROBE] line like the other pre-auth failures: capped per source, and it carries the
+        // client address, so the per-source picture (and anything reading the log) sees password
+        // guessing here too. The per-account [SECURITY] threshold line above stays uncapped.
+        RecordProbe(context, $"Passkey provisioning - invalid password for {ProbeLog.DisplayEmail(provisionUsername!)}",
+            provisionUsername);
         await SendDenyResponse(context, "Invalid password.");
         return;
     }
