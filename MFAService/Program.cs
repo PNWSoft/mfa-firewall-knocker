@@ -311,6 +311,7 @@ public class FirewallWorkerService : BackgroundService
     private readonly string _chain;
     private readonly IFirewallCommands _commands;
     private readonly object _firewallLock = new();
+    private readonly bool _loginNotice;
 
     // Hard ceiling on BouncerConfig:ExpirationHours. Deliberate multi-day windows are still
     // possible, but a misconfiguration cannot leave rules in the firewall indefinitely.
@@ -338,6 +339,19 @@ public class FirewallWorkerService : BackgroundService
         _rulePrefix = ValidateRulePrefix(config["BouncerConfig:RulePrefix"] ?? "MFA_Temp_");
         _chain = ValidateChain(config["BouncerConfig:IptablesChain"]);
         _commands = commands;
+        _loginNotice = ReadLoginNotice(config["LoginNotice:SendEmail"]);
+    }
+
+    // LoginNotice:SendEmail, read once at startup. A value that is not true/false is reported
+    // and treated as off: read per request, it threw after the ports had opened, so the grant
+    // stood while MFAWeb was told it had failed (0.7.0 audit).
+    internal static bool ReadLoginNotice(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        if (bool.TryParse(value.Trim(), out bool on)) return on;
+        ServiceLogger.Warn($"[CONFIG] LoginNotice:SendEmail must be true or false; '{value}' is neither, " +
+                           "so sign-in emails are off.");
+        return false;
     }
 
     // BouncerConfig:IptablesChain (Linux): the iptables/ip6tables chain new grants are written to.
@@ -1112,6 +1126,9 @@ public class FirewallWorkerService : BackgroundService
         if (string.IsNullOrWhiteSpace(request))
             return "ERROR: Empty request";
 
+        // MFAWeb sends neither, but a request with a leading BOM or whitespace before "DB:" would
+        // otherwise skip the DB: redaction below and be logged with its arguments (0.7.0 audit).
+        request = request.TrimStart('\uFEFF', ' ', '\t', '\r', '\n');
         ServiceLogger.Log($"[IPC] Request received: {RedactRequest(request)}");
 
         // Route database write commands to DatabaseLockService
@@ -1224,6 +1241,12 @@ public class FirewallWorkerService : BackgroundService
         }
 
         var ports = new List<(int Port, string Protocol)>();
+        var opened = new List<string>();
+        string source = GrantSource(ip, ipv6PrefixLength);
+        // One expiry for every rule of this request, and for its [GRANT] line and email, so all
+        // of them name the same time. Whole minutes: the Windows rule description holds no seconds.
+        var now = DateTime.UtcNow;
+        var expiresUtc = new DateTime(now.Ticks - now.Ticks % TimeSpan.TicksPerMinute, DateTimeKind.Utc).AddHours(expirationHours);
         try
         {
             // Serialize grants and expiry so the sweeper cannot delete a concurrently renewed rule.
@@ -1260,25 +1283,38 @@ public class FirewallWorkerService : BackgroundService
                 }
 
                 foreach (var (port, protocol) in ports)
-                    OpenFirewallPort(ip, port, username, protocol, expirationHours, ipv6PrefixLength);
+                {
+                    OpenFirewallPort(ip, port, username, protocol, expiresUtc, ipv6PrefixLength);
+                    opened.Add($"{port}/{protocol}");
+                }
             }
-
-            ServiceLogger.Log($"[IPC] Request completed in {sw.ElapsedMilliseconds}ms");
-            // Only after every port opened: the line and the notice report a grant, not an attempt.
-            var now = DateTime.UtcNow;
-            string source = GrantSource(ip, ipv6PrefixLength);
-            var portList = ports.Select(p => $"{p.Port}/{p.Protocol}").ToList();
-            ServiceLogger.Log(GrantLogLine(username, ip, source, portList, now.AddHours(expirationHours)));
-            // Sent in the background, so a slow relay does not delay the reply to MFAWeb.
-            if (_config.GetValue("LoginNotice:SendEmail", false))
-                ServiceMail.QueueLoginNotice(_config, username, ip, source, portList, expirationHours, now);
-            return "SUCCESS";
         }
         catch (Exception ex)
         {
             ServiceLogger.Error($"[FIREWALL ERROR] {ex.Message} (after {sw.ElapsedMilliseconds}ms)");
+            // Ports opened before the failure stay open until they expire; signing in again
+            // re-applies all of them. Say which, so a reader of [GRANT] lines is not left blind.
+            if (opened.Count > 0)
+                ServiceLogger.Warn(GrantLogLine(username, ip, source, opened, expiresUtc, partial: true) +
+                                   $" failed={ports[opened.Count].Port}/{ports[opened.Count].Protocol}");
             return $"ERROR: {ex.Message}";
         }
+
+        // Only after every port opened: the line and the notice report a grant, not an attempt.
+        // Nothing here may change the reply: the rules are already in place.
+        try
+        {
+            ServiceLogger.Log($"[IPC] Request completed in {sw.ElapsedMilliseconds}ms");
+            ServiceLogger.Log(GrantLogLine(username, ip, source, opened, expiresUtc));
+            // Sent in the background, so a slow relay does not delay the reply to MFAWeb.
+            if (_loginNotice)
+                ServiceMail.QueueLoginNotice(_config, username, ip, source, opened, expiresUtc, now);
+        }
+        catch (Exception ex)
+        {
+            ServiceLogger.Error($"[GRANT] Could not record the grant: {ex.Message}");
+        }
+        return "SUCCESS";
     }
 
     // Returns false for private, loopback, link-local, CGNAT, and unspecified
@@ -1324,10 +1360,14 @@ public class FirewallWorkerService : BackgroundService
             string body = request.Substring(3);
             int bar = body.IndexOf('|');
             string cmd = bar < 0 ? body : body.Substring(0, bar);
-            return $"DB:{cmd}|<redacted>";
+            return $"DB:{NeutralizeTags(cmd)}|<redacted>";
         }
-        return request;
+        return NeutralizeTags(request);
     }
+
+    // The request is logged before it is validated, so it must not be able to look like a log
+    // tag such as [GRANT] to something reading the log (0.7.0 audit). Same swap as ProbeLog's.
+    private static string NeutralizeTags(string text) => text.Replace('[', '(').Replace(']', ')');
 
     // -----------------------------------------------------------------------
     // FIREWALL OPERATIONS
@@ -1337,8 +1377,9 @@ public class FirewallWorkerService : BackgroundService
     // format is meant to stay stable; add fields at the end rather than change these. Every
     // value is validated before this point (plain email, parsed address, ports from config),
     // so none contains a space or '='.
-    internal static string GrantLogLine(string username, string ip, string source, IEnumerable<string> ports, DateTime expiresUtc)
-        => $"[GRANT] user={username} ip={ip} source={source} ports={string.Join(",", ports)} " +
+    internal static string GrantLogLine(string username, string ip, string source, IEnumerable<string> ports, DateTime expiresUtc,
+        bool partial = false)
+        => $"[{(partial ? "GRANT-PARTIAL" : "GRANT")}] user={username} ip={ip} source={source} ports={string.Join(",", ports)} " +
            $"expires={expiresUtc.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture)}";
 
     // The source a grant matches: the address itself, or for IPv6 with a prefix below 128 its
@@ -1358,11 +1399,11 @@ public class FirewallWorkerService : BackgroundService
         return $"{new System.Net.IPAddress(bytes)}/{ipv6PrefixLength}";
     }
 
-    private void OpenFirewallPort(string ip, int port, string username, string protocol, int expirationHours, int ipv6PrefixLength)
+    private void OpenFirewallPort(string ip, int port, string username, string protocol, DateTime expiresUtc, int ipv6PrefixLength)
     {
         // Invariant culture: ':' in a .NET format string is the culture's time separator, which is '.'
         // in some locales -- and the sweeper parses this text to decide when the rule expires.
-        string expiresClean = DateTime.UtcNow.AddHours(expirationHours).ToString("yyyy-MM-dd HH:mm 'UTC'", System.Globalization.CultureInfo.InvariantCulture);
+        string expiresClean = expiresUtc.ToString("yyyy-MM-dd HH:mm 'UTC'", System.Globalization.CultureInfo.InvariantCulture);
         string ruleName     = $"{_rulePrefix}{ip}_{port}_{protocol}";
         var fw = System.Diagnostics.Stopwatch.StartNew();
         ServiceLogger.Log($"[FIREWALL] Configuring rule: {ruleName}...");
@@ -1438,7 +1479,7 @@ public class FirewallWorkerService : BackgroundService
             // with SweepExpiredRules so the sweeper can find and remove them.
             string table    = LinuxTable(ip);
             string proto    = protocol.ToLowerInvariant();
-            long   expEpoch = DateTimeOffset.UtcNow.AddHours(expirationHours).ToUnixTimeSeconds();
+            long   expEpoch = new DateTimeOffset(expiresUtc).ToUnixTimeSeconds();
             // The username goes into the comment so that 'MFAAdmin delete' can find and remove
             // this user's grants, as it does on Windows. It is a plain email (checked in
             // ProcessFirewallRequest), so it contains no quote, space or shell character.
@@ -1845,11 +1886,11 @@ internal static class ServiceMail
     // Every value is validated before it gets here (plain email, parsed address, ports from
     // config), so none can carry a line break into the subject.
     internal static (string Subject, string Body) LoginNotice(string siteName, string server, string username, string ip,
-        string source, IEnumerable<string> ports, int hours, DateTime whenUtc)
+        string source, IEnumerable<string> ports, DateTime expiresUtc, DateTime whenUtc)
     {
         var inv = System.Globalization.CultureInfo.InvariantCulture;
         string when = whenUtc.ToString("yyyy-MM-dd HH:mm 'UTC'", inv);
-        string until = whenUtc.AddHours(hours).ToString("yyyy-MM-dd HH:mm 'UTC'", inv);
+        string until = expiresUtc.ToString("yyyy-MM-dd HH:mm 'UTC'", inv);
         string allowed = source == ip ? ip : $"{source} (the network containing {ip})";
         return ($"[{siteName}] {username} signed in from {ip} on {server}",
                 $"{username} signed in from {ip} at {when}.\n" +
@@ -1884,11 +1925,11 @@ internal static class ServiceMail
     }
 
     internal static void QueueLoginNotice(IConfiguration config, string username, string ip, string source,
-        IEnumerable<string> ports, int hours, DateTime whenUtc)
+        IEnumerable<string> ports, DateTime expiresUtc, DateTime whenUtc)
     {
         if (!TakeLoginNoticeSlot(whenUtc)) return;
         var (subject, body) = LoginNotice(config["SiteName"] ?? "MFA Auth", Environment.MachineName,
-            username, ip, source, ports.ToList(), hours, whenUtc);
+            username, ip, source, ports.ToList(), expiresUtc, whenUtc);
         _ = Task.Run(() => SendToAdmin(config, "LOGIN", subject, body));
     }
 

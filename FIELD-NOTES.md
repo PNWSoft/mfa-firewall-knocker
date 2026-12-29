@@ -48,8 +48,8 @@ and 51280; I don't know which ports AT&T intercepts or how they decide,
 or whether other carriers do something similar. If it stops working for you, check the addresses
 again (below) before assuming something else broke.
 
-The port number is not a security measure, and I'm not suggesting it as one: MFAWeb is exactly as
-exposed on 51280 as on 8443. 8443 remains the documented default.
+The port number is not a security measure, and I'm not suggesting it as one: MFAWeb is no less
+exposed on 51280 than on 8443. 8443 remains the documented default.
 
 Things to know if you try the same:
 

@@ -35,8 +35,15 @@ It does not see:
 The scenarios trigger on the **5th `[PROBE]` line from one source** within about an hour (a leaky
 bucket of capacity 4 that drains one event an hour; in testing, five lines 14 minutes apart
 triggered). Five matches the cap above: a
-source can't produce more than five lines an hour, so a higher threshold would rarely trigger.
-A legitimate user who mistypes their address or password five times will be banned too.
+source gets at most five lines in each of MFAWeb's one-hour windows, so a higher threshold would
+rarely trigger. A legitimate user who mistypes their address or password five times will be
+banned too.
+
+So can anyone who shares the user's source. Five attempts with made-up addresses are enough, and
+everyone behind that IPv4 address (an office or hotel NAT, a carrier's shared address) or in that
+IPv6 `/56` is banned with them, for every port the bouncer covers. A `/56` can also hold more than
+one customer, and carrier proxies put many users behind one address. If that matters for your
+users, scope the bouncer to MFAWeb's port where it supports that, or raise the threshold.
 
 A "source" follows MFAWeb's own definition:
 

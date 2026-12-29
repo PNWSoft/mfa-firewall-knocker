@@ -791,7 +791,8 @@ app.MapPost("/setup", async (HttpContext context, IAntiforgery antiforgery) =>
     if (setupBadPassword)
     {
         LoginFailureMonitor.RecordFailure(authedUsername!, context.Connection.RemoteIpAddress?.ToString() ?? "unknown");
-        AuditLogger.Warn("Provisioning - Invalid password");
+        // A capped [PROBE] line with the client address, like /setup-passkey's (0.7.0 audit).
+        RecordProbe(context, $"Provisioning - invalid password for {ProbeLog.DisplayEmail(authedUsername!)}", authedUsername);
         await SendDenyResponse(context, "Invalid password.");
         return;
     }
