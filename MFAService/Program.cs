@@ -1049,8 +1049,9 @@ public class FirewallWorkerService : BackgroundService
                     return;
                 }
 
+                // Logged once, by ProcessFirewallRequest, after a leading BOM or whitespace is
+                // trimmed: logged here first, such a "DB:" request skipped redaction (0.7.0 audit).
                 string request = Encoding.UTF8.GetString(buffer.ToArray());
-                ServiceLogger.Debug($"[IPC] Request read: '{RedactRequest(request)}'");
 
                 string response = ProcessFirewallRequest(request);
 
@@ -1242,6 +1243,7 @@ public class FirewallWorkerService : BackgroundService
 
         var ports = new List<(int Port, string Protocol)>();
         var opened = new List<string>();
+        bool applying = false;
         string source = GrantSource(ip, ipv6PrefixLength);
         // One expiry for every rule of this request, and for its [GRANT] line and email, so all
         // of them name the same time. Whole minutes: the Windows rule description holds no seconds.
@@ -1282,6 +1284,7 @@ public class FirewallWorkerService : BackgroundService
                     ports.Add((port, protocol));
                 }
 
+                applying = true;
                 foreach (var (port, protocol) in ports)
                 {
                     OpenFirewallPort(ip, port, username, protocol, expiresUtc, ipv6PrefixLength);
@@ -1294,7 +1297,9 @@ public class FirewallWorkerService : BackgroundService
             ServiceLogger.Error($"[FIREWALL ERROR] {ex.Message} (after {sw.ElapsedMilliseconds}ms)");
             // Ports opened before the failure stay open until they expire; signing in again
             // re-applies all of them. Say which, so a reader of [GRANT] lines is not left blind.
-            if (opened.Count > 0)
+            // Written for any failure while rules were being written, even with none confirmed:
+            // the failed port's rule may have been written before its check failed.
+            if (applying)
                 ServiceLogger.Warn(GrantLogLine(username, ip, source, opened, expiresUtc, partial: true) +
                                    $" failed={ports[opened.Count].Port}/{ports[opened.Count].Protocol}");
             return $"ERROR: {ex.Message}";

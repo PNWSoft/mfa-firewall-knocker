@@ -704,6 +704,16 @@ Test("a grant that fails part-way logs [GRANT-PARTIAL] naming the opened and fai
           line.TrimEnd().EndsWith(" failed=22/TCP"));
     Check(!log.Split('\n').Any(l => l.Contains("[GRANT] ")));
 });
+Test("a first port whose rule cannot be confirmed still logs [GRANT-PARTIAL]", () =>
+{
+    // IgnoreInsert: the insert "succeeds" but the rule is never there, so the check fails.
+    string log = CaptureConsole(() => Check(Worker(new FakeCommands { IgnoreInsert = true }).ProcessFirewallRequest(Request).StartsWith("ERROR:")));
+    var line = log.Split('\n').Single(l => l.Contains("[GRANT-PARTIAL]"));
+    Check(line.Contains(" ports= expires=") && line.TrimEnd().EndsWith(" failed=22/TCP"));
+    // Refused before any rule is written: nothing.
+    string refused = CaptureConsole(() => Worker(new FakeCommands()).ProcessFirewallRequest("10.0.0.1|review@example.com"));
+    Check(!refused.Contains("[GRANT"));
+});
 Test("the rule, the [GRANT] line and the email share one expiry, in whole minutes", () =>
 {
     var commands = new FakeCommands();

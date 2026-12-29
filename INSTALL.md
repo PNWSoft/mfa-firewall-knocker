@@ -445,11 +445,12 @@ passkey, invalid setup or registration links, a wrong enrolment password, failed
 are logged as `[PROBE]` lines, up to 5 per source and 50 in total in each one-hour window, with
 one summary line counting the rest.
 
-Each successful sign-in writes one `[GRANT]` line to MFAService's log (`mfaservice_<date>.log`,
-in `/var/log/mfa-auth/` on Linux), after every port has opened:
+Each completed grant writes one `[GRANT]` line to MFAService's log (`mfaservice_<date>.log`,
+in `/var/log/mfa-auth/` on Linux), after every port has opened. It is an Info line, so it needs
+`Logging:AppMinLevel` at `Info` (the default) or `Debug`:
 
 ```
-[2026-12-29 16:04:24 UTC] [INFO] [GRANT] user=a@example.com ip=2001:db8:1:2::5 source=2001:db8:1:2::/64 ports=51820/UDP,22/TCP expires=2026-12-30T04:04:24Z
+[2026-12-29 16:04:24 UTC] [INFO] [GRANT] user=a@example.com ip=2001:db8:1:2::5 source=2001:db8:1:2::/64 ports=51820/UDP,22/TCP expires=2026-12-30T04:04:00Z
 ```
 
 `ip` is the address the user signed in from, and `source` is what the firewall rule allows: the same
@@ -459,14 +460,16 @@ New fields are added at the end of the line rather than changing these. The addr
 the sign-in arrived from, which a carrier proxy can make differ from the address the protected
 service later sees.
 
-A grant that fails before any port opens writes no `[GRANT]` line. One that fails part-way, with
-some ports already open (a held firewall lock, for instance), writes a `[GRANT-PARTIAL]` line
-instead: the same fields for the ports that opened, then `failed=` with the port that didn't. The
-ports that opened stay open until they expire; signing in again re-applies all of them.
+A grant refused before any rule is written (a bad address or configuration) writes no `[GRANT]`
+line. One that fails while its rules are being written (a held firewall lock, for instance) writes
+a `[GRANT-PARTIAL]` Warn line instead: the same fields for the ports whose rules were written and
+confirmed, then `failed=` with the port whose rule could not be written or confirmed, which may
+be open. The ports that opened stay open until they expire; signing in again re-applies all of
+them.
 
 `user` is the account MFAWeb asked for, in validated form; MFAService doesn't look it up. When
 reading these lines, match the tag where it sits, straight after the timestamp and level
-(`] [INFO] [GRANT] `), not anywhere in the line, and read only files owned by root (SYSTEM or
+(`] [INFO] [GRANT] ` and `] [WARN] [GRANT-PARTIAL] `), not anywhere in the line, and read only files owned by root (SYSTEM or
 Administrators on Windows): the web account can write to the same folder (see SECURITY.md).
 
 > If a service fails to start and its log file shows only the startup line, or nothing, the
