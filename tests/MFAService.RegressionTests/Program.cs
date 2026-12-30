@@ -650,6 +650,117 @@ Test("passkey registration notice names the account and the time", () =>
     Check(userBody.Contains("a@example.com at 2026-11-23 18:05 UTC") && userBody.Contains("contact your administrator"));
     Check(adminBody.Contains("a@example.com at 2026-11-23 18:05 UTC"));
 });
+Test("sign-in notice names the account, address, server, ports and expiry", () =>
+{
+    var when = new DateTime(2026, 12, 29, 18, 5, 0, DateTimeKind.Utc);
+    var (subject, body) = ServiceMail.LoginNotice("Example VPN", "VPNHOST", "a@example.com", "8.8.8.8", "8.8.8.8",
+        new[] { "51820/UDP", "22/TCP" }, when.AddHours(12), when);
+    Check(subject == "[Example VPN] a@example.com signed in from 8.8.8.8 on VPNHOST");
+    Check(body.Contains("a@example.com signed in from 8.8.8.8 at 2026-12-29 18:05 UTC."));
+    Check(body.Contains("Opened on VPNHOST: 51820/UDP, 22/TCP, for 8.8.8.8, until 2026-12-30 06:05 UTC."));
+    // A widened IPv6 grant names the network the rule allows, not only the client's address.
+    var (_, body6) = ServiceMail.LoginNotice("Example VPN", "VPNHOST", "a@example.com", "2001:db8:1:2::5",
+        FirewallWorkerService.GrantSource("2001:db8:1:2::5", 64), new[] { "22/TCP" }, when.AddHours(1), when);
+    Check(body6.Contains("for 2001:db8:1:2::/64 (the network containing 2001:db8:1:2::5)"));
+    Check(FirewallWorkerService.GrantSource("2001:db8:1:2::5", 128) == "2001:db8:1:2::5");
+    Check(FirewallWorkerService.GrantSource("8.8.8.8", 64) == "8.8.8.8");
+});
+Test("a successful grant logs one [GRANT] line; a failed one logs none", () =>
+{
+    Check(FirewallWorkerService.GrantLogLine("a@example.com", "2001:db8:1:2::5", "2001:db8:1:2::/64",
+            new[] { "51820/UDP", "22/TCP" }, new DateTime(2026, 12, 30, 4, 4, 0, DateTimeKind.Utc))
+        == "[GRANT] user=a@example.com ip=2001:db8:1:2::5 source=2001:db8:1:2::/64 ports=51820/UDP,22/TCP expires=2026-12-30T04:04:00Z");
+    string ok = CaptureConsole(() => Check(WorkerWithIpv6PrefixLength(new FakeCommands(), 64, "51820/UDP", "22/TCP")
+        .ProcessFirewallRequest(RequestV6) == "SUCCESS"));
+    var lines = ok.Split('\n').Where(l => l.Contains("[GRANT]")).ToList();
+    Check(lines.Count == 1);
+    Check(lines[0].Contains("[GRANT] user=review@example.com ip=2001:4860:4860::8888 source=2001:4860:4860::/64 ports=51820/UDP,22/TCP expires="));
+    string failed = CaptureConsole(() => Check(Worker(new FakeCommands { FailInsert = true }).ProcessFirewallRequest(Request).StartsWith("ERROR:")));
+    Check(!failed.Contains("[GRANT]"));
+});
+Test("a LoginNotice:SendEmail value that is not true/false turns the email off and the grant still succeeds", () =>
+{
+    Check(FirewallWorkerService.ReadLoginNotice(null) == false);
+    Check(FirewallWorkerService.ReadLoginNotice("true") && FirewallWorkerService.ReadLoginNotice(" True "));
+    string log = CaptureConsole(() => Check(FirewallWorkerService.ReadLoginNotice("yes") == false));
+    Check(log.Contains("[CONFIG] LoginNotice:SendEmail must be true or false"));
+    var entries = new Dictionary<string, string?>
+    {
+        ["BouncerConfig:AllowedPorts:0"] = "22/TCP", ["BouncerConfig:RulePrefix"] = "MFA_Temp_",
+        ["LoginNotice:SendEmail"] = "yes",
+    };
+    var commands = new FakeCommands();
+    var worker = new FirewallWorkerService(new ConfigurationBuilder().AddInMemoryCollection(entries).Build(), commands);
+    string grant = CaptureConsole(() => Check(worker.ProcessFirewallRequest(Request) == "SUCCESS"));
+    Check(commands.Rules.Count == 1 && grant.Contains("[GRANT] user=review@example.com"));
+});
+Test("a grant that fails part-way logs [GRANT-PARTIAL] naming the opened and failed ports", () =>
+{
+    var commands = new FakeCommands { FailInsertMatching = "--dport 22 " };
+    string log = CaptureConsole(() => Check(Worker(commands, "51820/UDP", "22/TCP").ProcessFirewallRequest(Request).StartsWith("ERROR:")));
+    Check(commands.Rules.Count == 1);
+    var line = log.Split('\n').Single(l => l.Contains("[GRANT-PARTIAL]"));
+    Check(line.Contains("[GRANT-PARTIAL] user=review@example.com ip=8.8.8.8 source=8.8.8.8 ports=51820/UDP expires=") &&
+          line.TrimEnd().EndsWith(" failed=22/TCP"));
+    Check(!log.Split('\n').Any(l => l.Contains("[GRANT] ")));
+});
+Test("a first port whose rule cannot be confirmed still logs [GRANT-PARTIAL]", () =>
+{
+    // IgnoreInsert: the insert "succeeds" but the rule is never there, so the check fails.
+    string log = CaptureConsole(() => Check(Worker(new FakeCommands { IgnoreInsert = true }).ProcessFirewallRequest(Request).StartsWith("ERROR:")));
+    var line = log.Split('\n').Single(l => l.Contains("[GRANT-PARTIAL]"));
+    Check(line.Contains(" ports= expires=") && line.TrimEnd().EndsWith(" failed=22/TCP"));
+    // Refused before any rule is written: nothing.
+    string refused = CaptureConsole(() => Worker(new FakeCommands()).ProcessFirewallRequest("10.0.0.1|review@example.com"));
+    Check(!refused.Contains("[GRANT"));
+});
+Test("the rule, the [GRANT] line and the email share one expiry, in whole minutes", () =>
+{
+    var commands = new FakeCommands();
+    string log = CaptureConsole(() => Check(Worker(commands).ProcessFirewallRequest(Request) == "SUCCESS"));
+    string expires = Regex.Match(log, @"\[GRANT\] .* expires=(\S+)").Groups[1].Value;
+    var fromLine = DateTimeOffset.Parse(expires, System.Globalization.CultureInfo.InvariantCulture).ToUnixTimeSeconds();
+    long fromRule = long.Parse(Regex.Match(commands.Rules.Single(), @"exp:(\d+)").Groups[1].Value);
+    Check(fromLine == fromRule && fromRule % 60 == 0);
+});
+Test("a logged IPC request cannot carry a log tag, and a leading BOM cannot skip DB: redaction", () =>
+{
+    string log = CaptureConsole(() => Worker(new FakeCommands()).ProcessFirewallRequest("8.8.8.8 [GRANT] user=x@example.com|x"));
+    Check(log.Contains("Request received: 8.8.8.8 (GRANT) user=x@example.com|x") && !log.Contains("[GRANT] user=x@"));
+    string db = CaptureConsole(() => Worker(new FakeCommands()).ProcessFirewallRequest("\uFEFF DB:RENEW_PASSKEY_TOKEN|secret-token|cGFzcw=="));
+    Check(db.Contains("DB:RENEW_PASSKEY_TOKEN|<redacted>") && !db.Contains("secret-token"));
+});
+Test("sign-in notices are capped per hour", () =>
+{
+    var start = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+    int sent = 0;
+    for (int i = 0; i < ServiceMail.MaxLoginNoticesPerHour + 5; i++)
+        if (ServiceMail.TakeLoginNoticeSlot(start.AddSeconds(i))) sent++;
+    Check(sent == ServiceMail.MaxLoginNoticesPerHour);
+    Check(ServiceMail.TakeLoginNoticeSlot(start.AddHours(1).AddSeconds(1)));
+    // A clock stepped backward starts a new window rather than staying capped.
+    for (int i = 0; i < ServiceMail.MaxLoginNoticesPerHour; i++) ServiceMail.TakeLoginNoticeSlot(start.AddHours(1).AddSeconds(2));
+    Check(ServiceMail.TakeLoginNoticeSlot(start.AddMinutes(-5)));
+});
+Test("a failed grant takes no sign-in notice slot", () =>
+{
+    var start = new DateTime(2031, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+    Check(ServiceMail.TakeLoginNoticeSlot(start));   // opens a fresh window: count 1
+    var entries = new Dictionary<string, string?>
+    {
+        ["BouncerConfig:AllowedPorts:0"] = "22/TCP",
+        ["BouncerConfig:RulePrefix"] = "MFA_Temp_",
+        ["LoginNotice:SendEmail"] = "true",
+    };
+    var worker = new FirewallWorkerService(new ConfigurationBuilder().AddInMemoryCollection(entries).Build(),
+        new FakeCommands { FailInsert = true });
+    Check(worker.ProcessFirewallRequest(Request).StartsWith("ERROR:"));
+    // Had the failed grant queued a notice, it would have taken a slot from this window.
+    int sent = 0;
+    for (int i = 0; i < ServiceMail.MaxLoginNoticesPerHour; i++)
+        if (ServiceMail.TakeLoginNoticeSlot(start.AddSeconds(1))) sent++;
+    Check(sent == ServiceMail.MaxLoginNoticesPerHour - 1);
+});
 Test("certificate choice prefers a trusted chain over a newer untrusted certificate", () =>
 {
     using var key = System.Security.Cryptography.ECDsa.Create();
@@ -914,6 +1025,8 @@ sealed class FakeCommands : IFirewallCommands
     public bool IgnoreDelete { get; init; }
     // Fail only the deletion of rules whose line contains this text (Linux).
     public string? FailDeleteMatching { get; init; }
+    // Fail only the insertion of rules whose command line contains this text (Linux).
+    public string? FailInsertMatching { get; init; }
     // What the Windows expiry script prints, line by line (REMOVED|, FAILED|, UNPARSEABLE|).
     public string SweeperOutput { get; init; } = "";
     public List<string> Rules { get; } = new();
@@ -974,6 +1087,8 @@ sealed class FakeCommands : IFirewallCommands
         {
             if (!Chains.Contains(args[1])) throw new InvalidOperationException("Command failed with code 1");
             if (FailInsert) throw new InvalidOperationException("Command failed with code 1");
+            if (FailInsertMatching != null && string.Join(' ', args).Contains(FailInsertMatching))
+                throw new InvalidOperationException("Command failed with code 1");
             if (!IgnoreInsert)
             {
                 string Arg(string flag) => args[Array.IndexOf(args, flag) + 1];

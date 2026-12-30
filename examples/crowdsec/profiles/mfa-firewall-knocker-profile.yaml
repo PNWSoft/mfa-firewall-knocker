@@ -1,0 +1,17 @@
+# Example CrowdSec profile for the mfa-firewall-knocker scenarios: a short first ban that grows
+# for repeat offenders, instead of the default profiles' flat 4h. Not an official part of the
+# project: see ../README.md.
+#
+# Profiles are YAML documents in /etc/crowdsec/profiles.yaml, evaluated in order. Paste this
+# document ABOVE the default ones (followed by a "---" line), or the default 4h ban applies first.
+#
+# Duration: 15 minutes times one more than the number of decisions CrowdSec already holds for this
+# address or range, capped at 2 hours (15m, 30m, 45m, ... 120m).
+name: mfa_firewall_knocker_remediation
+filters:
+  - Alert.Remediation == true && Alert.GetScenario() startsWith "mfa-firewall-knocker/" && Alert.GetScope() in ["Ip", "Range"]
+decisions:
+  - type: ban
+    duration: 15m
+duration_expr: "Sprintf('%dm', min(120, 15 * (GetDecisionsCount(Alert.GetValue()) + 1)))"
+on_success: break

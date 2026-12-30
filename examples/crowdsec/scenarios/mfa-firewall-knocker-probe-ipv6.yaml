@@ -1,0 +1,27 @@
+# Example CrowdSec scenario: repeated pre-authentication failures from one IPv6 /56.
+# Not an official part of the project: see ../README.md.
+#
+# MFAWeb counts an IPv6 source as its /56 (an allocation is usually a /56 or /64, so the host
+# bits are free for an attacker to rotate), and caps [PROBE] lines per /56. Grouping here by
+# /56 matches that; grouping by full address would never reach the threshold. The decision is a
+# range: check that your bouncer enforces range decisions before relying on it.
+type: leaky
+name: mfa-firewall-knocker/probe-ipv6
+description: "Repeated failed sign-ins or invalid links on MFAWeb from one IPv6 /56"
+filter: "evt.Meta.log_type == 'mfa_probe' && evt.Meta.source_ip contains ':'"
+groupby: IpToRange(evt.Meta.source_ip, "/56")
+capacity: 4
+leakspeed: 1h
+blackhole: 1h
+scope:
+  type: Range
+  expression: IpToRange(evt.Meta.source_ip, "/56")
+labels:
+  service: mfa-firewall-knocker
+  confidence: 2
+  spoofable: 0
+  classification:
+    - attack.T1110
+  label: "MFA gate sign-in probing"
+  behavior: "http:bruteforce"
+  remediation: true

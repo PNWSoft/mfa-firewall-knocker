@@ -791,7 +791,8 @@ app.MapPost("/setup", async (HttpContext context, IAntiforgery antiforgery) =>
     if (setupBadPassword)
     {
         LoginFailureMonitor.RecordFailure(authedUsername!, context.Connection.RemoteIpAddress?.ToString() ?? "unknown");
-        AuditLogger.Warn("Provisioning - Invalid password");
+        // A capped [PROBE] line with the client address, like /setup-passkey's (0.7.0 audit).
+        RecordProbe(context, $"Provisioning - invalid password for {ProbeLog.DisplayEmail(authedUsername!)}", authedUsername);
         await SendDenyResponse(context, "Invalid password.");
         return;
     }
@@ -961,7 +962,11 @@ app.MapPost("/setup-passkey", async (HttpContext context, IAntiforgery antiforge
     {
         // A live token resolved this account. Token/username guesses never reach here.
         LoginFailureMonitor.RecordFailure(provisionUsername!, context.Connection.RemoteIpAddress?.ToString() ?? "unknown");
-        AuditLogger.Warn($"Passkey provisioning - invalid password for '{username}'");
+        // A [PROBE] line like the other pre-auth failures: capped per source, and it carries the
+        // client address, so the per-source picture (and anything reading the log) sees password
+        // guessing here too. The per-account [SECURITY] threshold line above stays uncapped.
+        RecordProbe(context, $"Passkey provisioning - invalid password for {ProbeLog.DisplayEmail(provisionUsername!)}",
+            provisionUsername);
         await SendDenyResponse(context, "Invalid password.");
         return;
     }
@@ -2150,7 +2155,8 @@ public static class LoginFailureMonitor
                 Subject = $"[MFA] {failures} failed logins for {username}",
                 Body    = $"{failures} failed login attempts for '{username}' within {_window.TotalMinutes:0} minutes.\n" +
                           $"Most recent attempt from {clientIp}.\n\n" +
-                          "This is a detection alert only — the account is NOT locked.\n\n-- MFAWeb login monitor"
+                          "This is a detection alert only — the account is NOT locked.\n\n-- MFAWeb login monitor\n" +
+                          $"Server: {Environment.MachineName}"
             };
             using var client = new SmtpClient(host, port) { EnableSsl = useSsl };
             if (!string.IsNullOrWhiteSpace(user) && !string.IsNullOrWhiteSpace(pass))

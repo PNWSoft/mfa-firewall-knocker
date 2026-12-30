@@ -120,7 +120,8 @@ All three components read from their own `appsettings.json`. Copy the
 | `BouncerConfig:RulePrefix` | Prefix applied to every firewall rule name. Must also match the value in MFAAdmin's config so the `diag` and `reset` commands can find the rules. Letters, digits, space, `_`, `.` and `-` only, 1-64 characters; MFAService refuses to start with anything else, since a quote in the prefix breaks the firewall commands and, on Linux, leaves grants the sweeper can never remove. Use a prefix no other firewall rule on the host starts with: the sweeper treats every rule with the prefix as its own, and reports one without a readable expiry as an error on every pass, with an alert email at most once a day. |
 | `BouncerConfig:Ipv6GrantPrefixLength` | How much of an IPv6 client's address a grant covers: `128` (the default) is the exact address, and anything down to `64` widens the grant to that address's network, so a client whose address changes within its `/64` (privacy addresses, cellular carriers) keeps access. Values outside 64-128 are clamped, with a `[CONFIG]` warning. IPv4 grants are never widened. Applies on both platforms: Windows has always handled IPv6 grants, as the exact address only, until 0.4.0; on Linux IPv6 grants are new in 0.4.0. |
 | `BouncerConfig:IptablesChain` | Linux only, optional. The `iptables`/`ip6tables` chain new grants are written to; absent or empty means `INPUT`. The chain must already exist in both tables, with a jump to it from `INPUT` ahead of any rule that drops the protected port; MFAService does not create or link it. See [Using a dedicated chain](#using-a-dedicated-chain). Letters, digits, `_` and `-`, not starting with `-`, at most 28 characters, and not `FORWARD` or `OUTPUT`; MFAService refuses to start with anything else. |
-| `SiteName` | Optional. Names the site in the email sent when a passkey is registered. Defaults to `MFA Auth`; use the same value as MFAAdmin. |
+| `SiteName` | Optional. Names the site in the email sent when a passkey is registered, and in the sign-in notice. Defaults to `MFA Auth`; use the same value as MFAAdmin. |
+| `LoginNotice:SendEmail` | Off by default. When on, MFAService emails `Smtp:NotifyAddress` after each successful grant: the account, the address it signed in from, the server's name, the ports opened, the address or network the rule allows, and when it expires. An administrator who sees a sign-in at an address or time that doesn't fit the account's owner can take it as a sign that someone else is using their passkey. It is sent only once every port has opened, never for a failed attempt, and in the background, so a slow relay doesn't delay the sign-in. At most 60 are emailed in each one-hour window (the window starts with the first email); beyond that a `[LOGIN]` warning is logged once, and the grants themselves are still logged. Needs `Smtp:{Host,FromAddress,NotifyAddress}`; without them a warning is logged instead. Read at startup: `true` or `false`, and any other value is logged as a `[CONFIG]` warning and treated as `false`. |
 | `HttpsCert:PemPath` | **Linux only, and required for expiry alerts there.** Full path to the certificate MFAWeb serves (e.g. `/etc/mfa-auth/tls/current/fullchain.pem`). There is no certificate store on Linux, so without this the expiry watchdog logs `[CERT] Monitor disabled` at startup and never alerts — and an expired certificate means no passkey sign-in at all. |
 
 When a passkey is registered, MFAService emails the account's own address and
@@ -440,8 +441,36 @@ Start-Service MFAWebService
 Check the logs at `C:\ProgramData\MFAAuth\Logs\` to verify startup. Each component writes one
 file per UTC day and deletes its own files older than 90 days; archive them elsewhere first if
 you need a longer history. Failures that anyone can trigger without signing in (addresses with no
-passkey, invalid setup or registration links, failed passkey checks) are logged as `[PROBE]`
-lines, up to 5 per source and 50 in total per hour, with one summary line counting the rest.
+passkey, invalid setup or registration links, a wrong enrolment password, failed passkey checks)
+are logged as `[PROBE]` lines, up to 5 per source and 50 in total in each one-hour window, with
+one summary line counting the rest.
+
+Each completed grant writes one `[GRANT]` line to MFAService's log (`mfaservice_<date>.log`,
+in `/var/log/mfa-auth/` on Linux), after every port has opened. It is an Info line, so it needs
+`Logging:AppMinLevel` at `Info` (the default) or `Debug`:
+
+```
+[2026-12-29 16:04:24 UTC] [INFO] [GRANT] user=a@example.com ip=2001:db8:1:2::5 source=2001:db8:1:2::/64 ports=51820/UDP,22/TCP expires=2026-12-30T04:04:00Z
+```
+
+`ip` is the address the user signed in from, and `source` is what the firewall rule allows: the same
+address, or with `Ipv6GrantPrefixLength` below 128 its network. It is meant for tools that read
+the log, such as a monitor that flags sign-ins from an address not seen before for that account.
+New fields are added at the end of the line rather than changing these. The address is the one
+the sign-in arrived from, which a carrier proxy can make differ from the address the protected
+service later sees.
+
+A grant refused before any rule is written (a bad address or configuration) writes no `[GRANT]`
+line. One that fails while its rules are being written (a held firewall lock, for instance) writes
+a `[GRANT-PARTIAL]` Warn line instead: the same fields for the ports whose rules were written and
+confirmed, then `failed=` with the port whose rule could not be written or confirmed, which may
+be open. The ports that opened stay open until they expire; signing in again re-applies all of
+them.
+
+`user` is the account MFAWeb asked for, in validated form; MFAService doesn't look it up. When
+reading these lines, match the tag where it sits, straight after the timestamp and level
+(`] [INFO] [GRANT] ` and `] [WARN] [GRANT-PARTIAL] `), not anywhere in the line, and read only files owned by root (SYSTEM or
+Administrators on Windows): the web account can write to the same folder (see SECURITY.md).
 
 > If a service fails to start and its log file shows only the startup line, or nothing, the
 > failure happened during configuration validation, which is reported outside the log file.
